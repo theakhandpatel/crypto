@@ -197,8 +197,6 @@ type channel struct {
 
 	incomingRequests chan *Request
 
-	sentEOF bool
-
 	// thread-safe data
 	remoteWin  window
 	pending    *buffer
@@ -211,11 +209,12 @@ type channel struct {
 	myConsumed uint32
 
 	// writeMu serializes calls to mux.conn.writePacket() and
-	// protects sentClose and packetPool. This mutex must be
+	// protects sentClose, sentEOF and packetPool. This mutex must be
 	// different from windowMu, as writePacket can block if there
 	// is a key exchange pending.
 	writeMu   sync.Mutex
 	sentClose bool
+	sentEOF   bool
 
 	// packetPool has a buffer for each extended channel ID to
 	// save allocations during writes.
@@ -226,15 +225,23 @@ type channel struct {
 	closeOnce sync.Once
 }
 
-// writePacket sends a packet. If the packet is a channel close, it updates
-// sentClose. This method takes the lock c.writeMu.
+// writePacket sends a packet. If the packet is a channel close or channel
+// EOF, it updates sentClose or sentEOF. This method takes the lock c.writeMu.
 func (ch *channel) writePacket(packet []byte) error {
 	ch.writeMu.Lock()
 	if ch.sentClose {
 		ch.writeMu.Unlock()
 		return io.EOF
 	}
-	ch.sentClose = (packet[0] == msgChannelClose)
+	if ch.sentEOF && (packet[0] == msgChannelData || packet[0] == msgChannelExtendedData) {
+		ch.writeMu.Unlock()
+		return io.EOF
+	}
+	if packet[0] == msgChannelClose {
+		ch.sentClose = true
+	} else if packet[0] == msgChannelEOF {
+		ch.sentEOF = true
+	}
 	err := ch.mux.conn.writePacket(packet)
 	ch.writeMu.Unlock()
 	return err
@@ -253,9 +260,6 @@ func (ch *channel) sendMessage(msg interface{}) error {
 // WriteExtended writes data to a specific extended stream. These streams are
 // used, for example, for stderr.
 func (ch *channel) WriteExtended(data []byte, extendedCode uint32) (n int, err error) {
-	if ch.sentEOF {
-		return 0, io.EOF
-	}
 	// 1 byte message type, 4 bytes remoteId, 4 bytes data length
 	opCode := byte(msgChannelData)
 	headerLength := uint32(9)
@@ -265,6 +269,10 @@ func (ch *channel) WriteExtended(data []byte, extendedCode uint32) (n int, err e
 	}
 
 	ch.writeMu.Lock()
+	if ch.sentEOF {
+		ch.writeMu.Unlock()
+		return 0, io.EOF
+	}
 	packet := ch.packetPool[extendedCode]
 	// We don't remove the buffer from packetPool, so
 	// WriteExtended calls from different goroutines will be
@@ -621,7 +629,6 @@ func (ch *channel) CloseWrite() error {
 	if !ch.decided {
 		return errUndecided
 	}
-	ch.sentEOF = true
 	return ch.sendMessage(channelEOFMsg{
 		PeersID: ch.remoteId})
 }

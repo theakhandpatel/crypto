@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"io"
 	"math/bits"
+	"sync"
 	"testing"
 	"time"
 	"unsafe"
@@ -247,4 +248,29 @@ func TestDiscardedExtendedDataAfterClose(t *testing.T) {
 			t.Fatalf("handleData after local close: %v", err)
 		}
 	}
+}
+
+func TestChannelCloseWriteConcurrentWithWrite(t *testing.T) {
+	c1, c2, mux := channelPair(t)
+	defer mux.Close()
+
+	var wg sync.WaitGroup
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		_, _ = io.Copy(io.Discard, c2)
+	}()
+	go func() {
+		defer wg.Done()
+		for range 100 {
+			if _, err := c1.Write([]byte("hello")); err != nil {
+				return
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		_ = c1.CloseWrite()
+	}()
+	wg.Wait()
 }
