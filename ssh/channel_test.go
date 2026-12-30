@@ -248,3 +248,78 @@ func TestDiscardedExtendedDataAfterClose(t *testing.T) {
 		}
 	}
 }
+
+func TestChannelDataAfterEOF(t *testing.T) {
+	c1, c2, mux := channelPair(t)
+	defer mux.Close()
+
+	if err := c1.CloseWrite(); err != nil {
+		t.Fatalf("CloseWrite: %v", err)
+	}
+
+	buf := make([]byte, 32)
+	if n, err := c2.Read(buf); n != 0 || err != io.EOF {
+		t.Fatalf("Read after EOF = (%d, %v), want (0, io.EOF)", n, err)
+	}
+
+	// barrier returns after the mux read loop has processed all packets
+	// sent before this call, using a wantReply request as a round trip.
+	barrier := func() {
+		t.Helper()
+		go func() {
+			if req, ok := <-c2.incomingRequests; ok {
+				_ = req.Reply(true, nil)
+			}
+		}()
+		if _, err := c1.SendRequest("eof-barrier", true, nil); err != nil {
+			t.Fatalf("SendRequest barrier: %v", err)
+		}
+	}
+
+	// sendData injects a raw channel data packet from c1 to c2 after EOF
+	// was already sent and processed on the channel.
+	sendData := func(extended uint32, payload []byte) {
+		t.Helper()
+		headerLen := 9
+		packetType := byte(msgChannelData)
+		if extended > 0 {
+			headerLen = 13
+			packetType = msgChannelExtendedData
+		}
+		pkt := make([]byte, headerLen+len(payload))
+		pkt[0] = packetType
+		binary.BigEndian.PutUint32(pkt[1:], c1.remoteId)
+		if extended > 0 {
+			binary.BigEndian.PutUint32(pkt[5:], extended)
+		}
+		binary.BigEndian.PutUint32(pkt[headerLen-4:], uint32(len(payload)))
+		copy(pkt[headerLen:], payload)
+		if err := c1.mux.conn.writePacket(pkt); err != nil {
+			t.Fatalf("writePacket: %v", err)
+		}
+		barrier()
+	}
+
+	c2.windowMu.Lock()
+	windowBefore := c2.myWindow
+	c2.windowMu.Unlock()
+
+	sendData(0, []byte("zombie"))
+	if n, err := c2.Read(buf); n != 0 || err != io.EOF {
+		t.Fatalf("Read after post-EOF data = (%q, %v), want (\"\", io.EOF)", buf[:n], err)
+	}
+
+	sendData(1, []byte("zombie-stderr"))
+	if n, err := c2.Stderr().Read(buf); n != 0 || err != io.EOF {
+		t.Fatalf("stderr Read after post-EOF data = (%q, %v), want (\"\", io.EOF)", buf[:n], err)
+	}
+
+	// The dropped data still reduces myWindow, so post-EOF data is
+	// bounded by the channel window.
+	c2.windowMu.Lock()
+	windowAfter := c2.myWindow
+	c2.windowMu.Unlock()
+	if windowAfter != windowBefore-uint32(len("zombie")+len("zombie-stderr")) {
+		t.Fatalf("myWindow = %d, want %d", windowAfter, windowBefore-uint32(len("zombie")+len("zombie-stderr")))
+	}
+}

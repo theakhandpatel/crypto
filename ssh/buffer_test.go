@@ -85,3 +85,20 @@ func TestBufferClose(t *testing.T) {
 		t.Fatal("Expected written == read == 15", r, r2, r3, r4)
 	}
 }
+
+func TestBufferWriteAfterEOF(t *testing.T) {
+	b := newBuffer()
+	b.write(alphabet[:5])
+	b.eof()
+	b.write(alphabet[5:10])
+
+	buf := make([]byte, 16)
+	n, err := b.Read(buf)
+	if n != 5 || err != nil || string(buf[:n]) != string(alphabet[:5]) {
+		t.Fatalf("first Read = (%q, %v), want (%q, nil)", buf[:n], err, alphabet[:5])
+	}
+	n, err = b.Read(buf)
+	if n != 0 || err != io.EOF {
+		t.Fatalf("second Read = (%q, %v), want (\"\", io.EOF)", buf[:n], err)
+	}
+}

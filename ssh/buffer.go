@@ -43,6 +43,10 @@ func newBuffer() *buffer {
 // buf must not be modified after the call to write.
 func (b *buffer) write(buf []byte) {
 	b.Cond.L.Lock()
+	if b.closed {
+		b.Cond.L.Unlock()
+		return
+	}
 	e := &element{buf: buf}
 	b.tail.next = e
 	b.tail = e
